@@ -37,9 +37,6 @@ class DiffusionPolicy(nn.Module):
                  # Timestep sampling
                  timestep_sampling='uniform',
                  timestep_bias_power=1.0,
-                 # Task embedding
-                 task_embedding_dim=0,
-                 task_embedding_proj_dim=128,
                  # Compositional model
                  n_primitives=0,
                  latent_dim=8,
@@ -48,10 +45,6 @@ class DiffusionPolicy(nn.Module):
                  average_latents=False,
                  compose_norm='legacy',
                  slot_dropout=0.0,
-                 slot_mode='additive',
-                 tecnet_margin=0.1,
-                 tecnet_loss_weight=1.0,
-                 vae_kl_weight=1e-4,
                  demo_obs_horizon=None,
                  encoder_hidden_dim=512,
                  segment_demos=False,
@@ -59,18 +52,12 @@ class DiffusionPolicy(nn.Module):
                  separate_encoders=False,
                  per_primitive_z_proj=False,
                  encoder_type='mlp',
-                 num_tasks=None,
-                 task_id_offset=0,
-                 task_descriptions=None,
-                 t5_model_name='google-t5/t5-base',
                  n_latent_tokens=4,
                  perceiver_d_model=256,
                  perceiver_n_heads=4,
                  perceiver_n_layers=2,
                  latent_decorr_weight=0.0,
                  obs_image_dropout=0.0,
-                 # FiLM vision conditioning
-                 film_conditioning=False,
                  # Separate residual dropout
                  p_drop_residual=None,
                  # EDM noise schedule
@@ -92,7 +79,6 @@ class DiffusionPolicy(nn.Module):
 
         self.obs_encoder = obs_encoder
         self.obs_image_dropout = obs_image_dropout
-        self.film_conditioning = film_conditioning
 
         # Compute image feature dim (for selective dropout)
         self._img_feature_dim = obs_feature_dim - sum(
@@ -100,53 +86,20 @@ class DiffusionPolicy(nn.Module):
             if k in obs_encoder.low_dim_keys
         )
         self.arch = arch
-        self.task_embedding_dim = task_embedding_dim
         self.compositional = n_primitives > 0
         self.n_primitives = n_primitives
         self.latent_decorr_weight = latent_decorr_weight
         self.compose_n_demos = compose_n_demos
         self.average_latents = average_latents
-        self.encoder_type = encoder_type
-        self.slot_mode = slot_mode
-        self.tecnet_margin = tecnet_margin
-        self.tecnet_loss_weight = tecnet_loss_weight
-        self.vae_kl_weight = vae_kl_weight
-        self._last_per_demo_z = None
-        if encoder_type == 'perceiver':
-            n_latent_tokens_eff = n_latent_tokens
-        elif encoder_type == 'frames':
-            # In-context control: every strided demo frame is one cond token.
-            assert demo_obs_horizon is not None and demo_obs_horizon > 0, \
-                "encoder_type='frames' requires demo_obs_horizon"
-            n_latent_tokens_eff = demo_obs_horizon
-        elif n_primitives > 0 and slot_mode == 'concat':
-            # Non-additive concat baseline: the K slots collapse to ONE token
-            # per composed demo; all demo tokens enter a single denoiser call.
-            assert encoder_type in ('mlp', 'vae'), \
-                "slot_mode='concat' expects a (B, K, L) demo encoder"
-            n_latent_tokens_eff = (1 if average_latents
-                                   else max(1, compose_n_demos))
-        else:
-            n_latent_tokens_eff = 1
-
-        # Task embedding projection MLP
-        self.task_proj = None
-        if task_embedding_dim > 0:
-            if arch == 'unet':
-                proj_out_dim = task_embedding_proj_dim
-            else:
-                proj_out_dim = obs_feature_dim
-            self.task_proj = nn.Sequential(
-                nn.Linear(task_embedding_dim, proj_out_dim),
-                nn.ReLU(),
-                nn.Linear(proj_out_dim, proj_out_dim),
-            )
+        if encoder_type not in ('mlp', 'perceiver'):
+            raise ValueError(f"Unknown encoder_type: {encoder_type}")
+        # Conditioning tokens contributed by each latent
+        n_latent_tokens_eff = (n_latent_tokens if encoder_type == 'perceiver'
+                               else 1)
 
         # Build base denoiser
         if arch == 'unet':
             global_cond_dim = obs_feature_dim * n_obs_steps
-            if task_embedding_dim > 0:
-                global_cond_dim += task_embedding_proj_dim
             if n_primitives > 0:
                 global_cond_dim += latent_dim * n_latent_tokens_eff
             base_denoiser = ConditionalUnet1D(
@@ -160,8 +113,6 @@ class DiffusionPolicy(nn.Module):
             )
         elif arch == 'transformer':
             transformer_n_obs_steps = n_obs_steps
-            if task_embedding_dim > 0:
-                transformer_n_obs_steps += 1
             # Latent tokens are prepended between timestep and obs in the
             # CompositionalDenoiser. They're task-level conditioning and
             # should be visible to every action, not gated by the causal
@@ -211,82 +162,34 @@ class DiffusionPolicy(nn.Module):
         if n_primitives > 0:
             from models.compositional import (
                 PrimitiveEncoder, PerceiverPrimitiveEncoder,
-                TaskIdEncoder, T5LatentEncoder, FrameTokenEncoder,
-                TecNetEncoder, VAEPrimitiveEncoder,
                 CompositionalDenoiser)
 
-            if encoder_type == 'task_id':
-                assert num_tasks is not None and num_tasks > 0, \
-                    "encoder_type='task_id' requires num_tasks > 0"
-                self.primitive_encoder = TaskIdEncoder(
-                    num_tasks=num_tasks,
+            assert demo_obs_horizon is not None and demo_obs_horizon > 0, \
+                "demo_obs_horizon must be set when using a demo encoder"
+
+            if encoder_type == 'perceiver':
+                self.primitive_encoder = PerceiverPrimitiveEncoder(
+                    input_dim=obs_feature_dim,
                     n_primitives=n_primitives,
                     latent_dim=latent_dim,
-                    demo_horizon=demo_obs_horizon,
-                    task_id_offset=task_id_offset,
-                )
-            elif encoder_type == 't5':
-                assert task_descriptions is not None and len(task_descriptions) > 0, \
-                    "encoder_type='t5' requires task_descriptions"
-                self.primitive_encoder = T5LatentEncoder(
-                    descriptions=task_descriptions,
-                    n_primitives=n_primitives,
-                    latent_dim=latent_dim,
-                    model_name=t5_model_name,
+                    n_latent_tokens=n_latent_tokens,
+                    d_model=perceiver_d_model,
+                    n_heads=perceiver_n_heads,
+                    n_layers=perceiver_n_layers,
                     demo_horizon=demo_obs_horizon,
                 )
             else:
-                assert demo_obs_horizon is not None and demo_obs_horizon > 0, \
-                    "demo_obs_horizon must be set when using a demo encoder"
-
-                if encoder_type == 'frames':
-                    self.primitive_encoder = FrameTokenEncoder(
-                        input_dim=obs_feature_dim,
-                        latent_dim=latent_dim,
-                        demo_horizon=demo_obs_horizon,
-                        n_primitives=n_primitives,
-                    )
-                elif encoder_type == 'tecnet':
-                    self.primitive_encoder = TecNetEncoder(
-                        input_dim=obs_feature_dim,
-                        latent_dim=latent_dim,
-                        demo_horizon=demo_obs_horizon,
-                        n_primitives=n_primitives,
-                        hidden_dim=encoder_hidden_dim,
-                    )
-                elif encoder_type == 'vae':
-                    assert latent_pooling == 'flat', \
-                        "encoder_type='vae' implements flat pooling only"
-                    self.primitive_encoder = VAEPrimitiveEncoder(
-                        input_dim=obs_feature_dim,
-                        n_primitives=n_primitives,
-                        latent_dim=latent_dim,
-                        demo_horizon=demo_obs_horizon,
-                        hidden_dim=encoder_hidden_dim,
-                    )
-                elif encoder_type == 'perceiver':
-                    self.primitive_encoder = PerceiverPrimitiveEncoder(
-                        input_dim=obs_feature_dim,
-                        n_primitives=n_primitives,
-                        latent_dim=latent_dim,
-                        n_latent_tokens=n_latent_tokens,
-                        d_model=perceiver_d_model,
-                        n_heads=perceiver_n_heads,
-                        n_layers=perceiver_n_layers,
-                        demo_horizon=demo_obs_horizon,
-                    )
-                else:
-                    self.primitive_encoder = PrimitiveEncoder(
-                        input_dim=obs_feature_dim,
-                        n_primitives=n_primitives,
-                        latent_dim=latent_dim,
-                        demo_horizon=demo_obs_horizon,
-                        hidden_dim=encoder_hidden_dim,
-                        latent_pooling=latent_pooling,
-                        segment_demos=segment_demos,
-                        separate_encoders=separate_encoders,
-                        segment_length=segment_length,
-                    )
+                self.primitive_encoder = PrimitiveEncoder(
+                    input_dim=obs_feature_dim,
+                    n_primitives=n_primitives,
+                    latent_dim=latent_dim,
+                    demo_horizon=demo_obs_horizon,
+                    hidden_dim=encoder_hidden_dim,
+                    latent_pooling=latent_pooling,
+                    segment_demos=segment_demos,
+                    separate_encoders=separate_encoders,
+                    segment_length=segment_length,
+                )
             self.model = CompositionalDenoiser(
                 base_denoiser=base_denoiser,
                 n_primitives=n_primitives,
@@ -296,7 +199,6 @@ class DiffusionPolicy(nn.Module):
                 per_primitive_z_proj=per_primitive_z_proj,
                 compose_norm=compose_norm,
                 slot_dropout=slot_dropout,
-                slot_mode=slot_mode,
             )
         else:
             self.model = base_denoiser
@@ -342,10 +244,6 @@ class DiffusionPolicy(nn.Module):
     def set_normalizer(self, normalizer: LinearNormalizer):
         self.normalizer.load_state_dict(normalizer.state_dict())
 
-    def set_task_embeddings(self, embeddings: torch.Tensor):
-        """Register frozen task embeddings buffer (num_tasks, embed_dim)."""
-        self.register_buffer('task_embeddings', embeddings)
-
     # ========= compositional helpers ============
     def _encode_demos(self, demo_obs):
         """Encode demo observations into combined latents.
@@ -379,17 +277,9 @@ class DiffusionPolicy(nn.Module):
             z_n = self.primitive_encoder(demo_features[:, n])  # (B, K, L)
             zs.append(z_n)
 
-        # Stash per-demo latents for auxiliary objectives (TecNets margin)
-        self._last_per_demo_z = (torch.stack(zs, dim=1)
-                                 if (self.training
-                                     and self.encoder_type == 'tecnet')
-                                 else None)
-
         # Combine latents
         if self.average_latents:
             z = torch.stack(zs, dim=1).mean(dim=1)  # (B, K, L)
-            if getattr(self.primitive_encoder, 'renormalize_composed', False):
-                z = F.normalize(z, dim=-1)  # TecNets: s = norm(mean(embeds))
         else:
             z = torch.cat(zs, dim=1)  # (B, N*K, L)
 
@@ -406,22 +296,6 @@ class DiffusionPolicy(nn.Module):
         assert self.compositional, "encode_demos requires compositional model"
         ndemo_obs = self.normalizer.normalize(demo_obs)
         return self._encode_demos(ndemo_obs)
-
-    def encode_task_id(self, task_ids):
-        """Public API: encode integer task IDs.
-
-        Valid for encoder_type in ('task_id', 't5') — both take task IDs as
-        input and produce (B, K, L) latents.
-
-        Args:
-            task_ids: (B,) int64 task indices
-        Returns:
-            z: (B, K, L)
-        """
-        assert self.compositional, "encode_task_id requires compositional model"
-        assert self.encoder_type in ('task_id', 't5'), \
-            f"encode_task_id only valid for encoder_type in (task_id, t5); got {self.encoder_type}"
-        return self.primitive_encoder(task_ids)
 
     @torch.no_grad()
     def build_demo_feature_cache(self, dataset):
@@ -530,16 +404,8 @@ class DiffusionPolicy(nn.Module):
             z_n = self.primitive_encoder(features[:, n])  # (B, K, L)
             zs.append(z_n)
 
-        # Stash per-demo latents for auxiliary objectives (TecNets margin)
-        self._last_per_demo_z = (torch.stack(zs, dim=1)
-                                 if (self.training
-                                     and self.encoder_type == 'tecnet')
-                                 else None)
-
         if self.average_latents:
             z = torch.stack(zs, dim=1).mean(dim=1)  # (B, K, L)
-            if getattr(self.primitive_encoder, 'renormalize_composed', False):
-                z = F.normalize(z, dim=-1)  # TecNets: s = norm(mean(embeds))
         else:
             z = torch.cat(zs, dim=1)  # (B, N*K, L)
         return z
@@ -633,12 +499,10 @@ class DiffusionPolicy(nn.Module):
         return trajectory
 
     def predict_action(self, obs_dict: Dict[str, torch.Tensor],
-                       task_embedding: torch.Tensor = None,
                        demo_latents: torch.Tensor = None
                        ) -> Dict[str, torch.Tensor]:
         """
         obs_dict: {key: (B, To, *obs_shape)}
-        task_embedding: optional (B, embed_dim) raw embedding for eval
         demo_latents: optional (B, K, L) pre-computed compositional latents
         Returns: {'action': (B, Na, Da), 'action_pred': (B, T, Da)}
         """
@@ -652,24 +516,9 @@ class DiffusionPolicy(nn.Module):
         dtype = self.dtype
 
         # Encode observations: (B, To, ...) -> (B*To, ...) -> encode -> reshape
-        film_cond = None
-        if self.film_conditioning and task_embedding is not None:
-            film_cond = task_embedding.unsqueeze(1).expand(
-                -1, To, -1).reshape(B * To, -1)
-
         this_nobs = dict_apply(
             nobs, lambda x: x[:, :To, ...].reshape(-1, *x.shape[2:]))
-        nobs_features = self.obs_encoder(this_nobs, film_cond=film_cond)
-
-        # Project task embedding if provided (zero-fill if model expects one but none given)
-        task_emb_proj = None
-        if self.task_proj is not None:
-            if task_embedding is not None:
-                task_emb_proj = self.task_proj(task_embedding)
-            else:
-                task_emb_proj = torch.zeros(
-                    B, self.task_proj[-1].out_features,
-                    device=device, dtype=dtype)
+        nobs_features = self.obs_encoder(this_nobs)
 
         cond_data = torch.zeros(
             size=(B, T, Da), device=device, dtype=dtype)
@@ -677,16 +526,11 @@ class DiffusionPolicy(nn.Module):
 
         if self.arch == 'unet':
             global_cond = nobs_features.reshape(B, -1)
-            if task_emb_proj is not None:
-                global_cond = torch.cat([global_cond, task_emb_proj], dim=-1)
             nsample = self.conditional_sample(
                 cond_data, cond_mask,
                 global_cond=global_cond, z=demo_latents)
         else:
             cond = nobs_features.reshape(B, To, -1)
-            if task_emb_proj is not None:
-                cond = torch.cat(
-                    [cond, task_emb_proj.unsqueeze(1)], dim=1)
             nsample = self.conditional_sample(
                 cond_data, cond_mask,
                 cond=cond, z=demo_latents)
@@ -705,31 +549,6 @@ class DiffusionPolicy(nn.Module):
             'action_pred': action_pred
         }
 
-    def _add_aux_conditioning_losses(self, loss, batch):
-        """Auxiliary encoder objectives (training only, no-op by default):
-        TecNets hinge margin loss on per-demo embeddings, and the VAE KL
-        term stashed by VAEPrimitiveEncoder. Diagnostics are exposed as
-        self._last_tecnet_loss / self._last_kl for logging."""
-        if not self.compositional:
-            return loss
-        if (self.encoder_type == 'tecnet' and self.training
-                and self._last_per_demo_z is not None
-                and 'task_id' in batch):
-            from models.compositional import tecnet_margin_loss
-            emb_loss = tecnet_margin_loss(
-                self._last_per_demo_z, batch['task_id'],
-                margin=self.tecnet_margin)
-            loss = loss + self.tecnet_loss_weight * emb_loss
-            self._last_tecnet_loss = float(emb_loss.detach())
-            self._last_per_demo_z = None
-        kl_terms = getattr(self.primitive_encoder, '_kl_terms', None)
-        if kl_terms:
-            kl = torch.stack(kl_terms).mean()
-            kl_terms.clear()
-            loss = loss + self.vae_kl_weight * kl
-            self._last_kl = float(kl.detach())
-        return loss
-
     def _sample_timesteps(self, batch_size, device):
         T = self.noise_scheduler.config.num_train_timesteps
         if self.timestep_sampling == 'uniform':
@@ -745,7 +564,6 @@ class DiffusionPolicy(nn.Module):
     def compute_loss(self, batch):
         """
         batch: {'obs': {key: (B, T, *shape)}, 'action': (B, T, Da),
-                'task_id': (B,) optional,
                 'demo_obs': {key: (B, N, demo_T, *shape)} optional,
                 'demo_ep_indices': (B, N) optional (used with demo cache)}
         Returns: scalar loss
@@ -755,18 +573,10 @@ class DiffusionPolicy(nn.Module):
         batch_size = nactions.shape[0]
         To = self.n_obs_steps
 
-        # Encode observations (with optional FiLM conditioning)
-        film_cond = None
-        if (self.film_conditioning
-                and hasattr(self, 'task_embeddings')
-                and 'task_id' in batch):
-            raw_emb = self.task_embeddings[batch['task_id']]
-            film_cond = raw_emb.unsqueeze(1).expand(
-                -1, To, -1).reshape(batch_size * To, -1)
-
+        # Encode observations
         this_nobs = dict_apply(
             nobs, lambda x: x[:, :To, ...].reshape(-1, *x.shape[2:]))
-        nobs_features = self.obs_encoder(this_nobs, film_cond=film_cond)
+        nobs_features = self.obs_encoder(this_nobs)
 
         # Image feature dropout: zero out image features for random samples,
         # keeping low-dim proprioception intact. Forces denoiser to use latents
@@ -781,20 +591,10 @@ class DiffusionPolicy(nn.Module):
             feat_mask[drop_expanded, :self._img_feature_dim] = 0.0
             nobs_features = nobs_features * feat_mask
 
-        # Task embedding projection
-        task_emb_proj = None
-        if self.task_proj is not None and 'task_id' in batch:
-            task_emb = self.task_embeddings[batch['task_id']]  # (B, embed_dim)
-            task_emb_proj = self.task_proj(task_emb)
-
-        # Compositional: encode demos OR look up per-task embedding (task_id / t5)
+        # Compositional: encode the context demonstrations
         z = None
         if self.compositional:
-            if self.encoder_type in ('task_id', 't5'):
-                assert 'task_id' in batch, \
-                    f"{self.encoder_type} encoder requires 'task_id' in batch"
-                z = self.primitive_encoder(batch['task_id'])
-            elif (self._demo_feature_cache is not None
+            if (self._demo_feature_cache is not None
                     and 'demo_ep_indices' in batch):
                 z = self._encode_demos_cached(batch['demo_ep_indices'])
             elif 'demo_obs' in batch:
@@ -805,14 +605,9 @@ class DiffusionPolicy(nn.Module):
 
         if self.arch == 'unet':
             global_cond = nobs_features.reshape(batch_size, -1)
-            if task_emb_proj is not None:
-                global_cond = torch.cat([global_cond, task_emb_proj], dim=-1)
             cond = None
         else:
             cond = nobs_features.reshape(batch_size, To, -1)
-            if task_emb_proj is not None:
-                cond = torch.cat(
-                    [cond, task_emb_proj.unsqueeze(1)], dim=1)
             global_cond = None
 
         # Sample noise
@@ -857,7 +652,6 @@ class DiffusionPolicy(nn.Module):
                 from models.compositional import latent_decorrelation_loss
                 loss = loss + self.latent_decorr_weight * latent_decorrelation_loss(z)
 
-            loss = self._add_aux_conditioning_losses(loss, batch)
             return loss
 
         # Standard DDPM/DDIM training
@@ -913,7 +707,6 @@ class DiffusionPolicy(nn.Module):
             from models.compositional import latent_decorrelation_loss
             loss = loss + self.latent_decorr_weight * latent_decorrelation_loss(z)
 
-        loss = self._add_aux_conditioning_losses(loss, batch)
         return loss
 
     def get_optimizer(self, learning_rate=1e-4, weight_decay=1e-6,
@@ -937,12 +730,6 @@ class DiffusionPolicy(nn.Module):
                 "params": list(self.obs_encoder.parameters()),
                 "weight_decay": weight_decay
             })
-            # Task projection
-            if self.task_proj is not None:
-                optim_groups.append({
-                    "params": list(self.task_proj.parameters()),
-                    "weight_decay": weight_decay
-                })
             # Compositional components
             if self.compositional:
                 # CompositionalDenoiser's own params (e.g. z_proj)

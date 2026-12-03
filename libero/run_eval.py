@@ -142,50 +142,8 @@ def main():
               f"but inference will use {inference_scheduler_type}")
     print(f"  Inference scheduler: {inference_scheduler_type}, steps: {num_inference_steps}")
 
-    # Task embedding config from checkpoint
-    task_embedding_format = getattr(args, 'task_embedding_format', 'none')
-    task_embedding_proj_dim = getattr(args, 'task_embedding_proj_dim', 128)
-    task_embedding_dim = 0
-    if task_embedding_format != 'none':
-        from models.task_embedder import EMBEDDING_DIMS
-        if task_embedding_format == 'task_id':
-            # One-hot dim = num_tasks; resolved from the checkpoint's
-            # stored task_embeddings buffer (shape (num_tasks, num_tasks)).
-            ckpt_state = (checkpoint.get('ema_model') if args.use_ema
-                          else checkpoint.get('model')) or checkpoint['model']
-            assert 'task_embeddings' in ckpt_state, (
-                "task_embedding_format=task_id requires a 'task_embeddings' "
-                "buffer in the checkpoint state_dict")
-            task_embedding_dim = int(ckpt_state['task_embeddings'].shape[1])
-        else:
-            task_embedding_dim = EMBEDDING_DIMS[task_embedding_format]
-    print(f"  Task embedding: {task_embedding_format} (dim={task_embedding_dim})")
-
     # Compositional config from checkpoint (defaults when a key is absent)
     n_primitives = getattr(args, 'n_primitives', 0)
-    # task_id encoder needs num_tasks + offset; T5 needs descriptions.
-    # Both are read directly from the trained checkpoint's args.
-    num_tasks_eval = getattr(args, 'num_tasks', None)
-    task_id_offset_eval = getattr(args, 'task_id_offset', 0)
-    task_descriptions_eval = None
-    if getattr(args, 'encoder_type', 'mlp') == 't5':
-        # Re-derive descriptions from the same FT dataset used at training.
-        try:
-            from libero.libero.benchmark import grab_language_from_filename
-            ft_dataset_dir = getattr(args, 'dataset_dir', None)
-            if ft_dataset_dir is not None:
-                from pathlib import Path
-                # Sort on the suffix-stripped name to match LiberoDataset's
-                # training-time task order ('X' must sort before 'X_and_Y';
-                # the raw glob order swaps prefix-collision pairs).
-                hdf5s = sorted(Path(ft_dataset_dir).glob("*.hdf5"),
-                               key=lambda p: p.name.replace('_demo.hdf5', ''))
-                task_descriptions_eval = [
-                    grab_language_from_filename(p.name.replace('_demo.hdf5', '.bddl'))
-                    for p in hdf5s
-                ]
-        except Exception as e:
-            print(f"  WARN: could not derive task descriptions for T5: {e}")
     latent_dim = getattr(args, 'latent_dim', 8)
     latent_pooling = getattr(args, 'latent_pooling', 'flat')
     compose_n_demos = getattr(args, 'compose_n_demos', 0)
@@ -200,7 +158,6 @@ def main():
     latent_decorr_weight = getattr(args, 'latent_decorr_weight', 0.0)
     compose_norm = getattr(args, 'compose_norm', 'legacy')
     slot_dropout = getattr(args, 'slot_dropout', 0.0)
-    slot_mode = getattr(args, 'slot_mode', 'additive')
     encoder_type = getattr(args, 'encoder_type', 'mlp')
     n_latent_tokens = getattr(args, 'n_latent_tokens', 4)
     perceiver_d_model = getattr(args, 'perceiver_d_model', 256)
@@ -211,18 +168,11 @@ def main():
         enc_info = f", encoder={encoder_type}" if encoder_type != 'mlp' else ""
         if encoder_type == 'perceiver':
             enc_info += f"(M={n_latent_tokens})"
-        if slot_mode != 'additive':
-            enc_info += f", slot_mode={slot_mode}"
         print(f"  Compositional: K={n_primitives}, L={latent_dim}, "
               f"N={compose_n_demos}, demo_horizon={demo_obs_horizon}"
               f"{enc_info}")
 
     vision_backbone = getattr(args, 'vision_backbone', 'resnet18')
-    film_conditioning = getattr(args, 'film_conditioning', False)
-    film_dim = task_embedding_dim if film_conditioning else 0
-    if film_dim > 0:
-        print(f"  FiLM conditioning: dim={film_dim}")
-
     freeze_backbone = getattr(args, 'freeze_vision_backbone', True)
     obs_encoder = MultiImageObsEncoder(
         shape_meta=shape_meta,
@@ -230,7 +180,6 @@ def main():
         img_encoder_out_dim=args.img_encoder_out_dim,
         use_group_norm=args.use_group_norm,
         vision_backbone=vision_backbone,
-        film_dim=film_dim,
         freeze_backbone=freeze_backbone)
 
     policy = DiffusionPolicy(
@@ -256,8 +205,6 @@ def main():
         causal_attn=args.causal_attn,
         timestep_sampling=getattr(args, 'timestep_sampling', 'uniform'),
         timestep_bias_power=getattr(args, 'timestep_bias_power', 1.0),
-        task_embedding_dim=task_embedding_dim,
-        task_embedding_proj_dim=task_embedding_proj_dim,
         # Compositional
         n_primitives=n_primitives,
         latent_dim=latent_dim,
@@ -272,18 +219,12 @@ def main():
         per_primitive_z_proj=per_primitive_z_proj,
         compose_norm=compose_norm,
         slot_dropout=slot_dropout,
-        slot_mode=slot_mode,
         encoder_type=encoder_type,
-        num_tasks=num_tasks_eval,
-        task_id_offset=task_id_offset_eval,
-        task_descriptions=task_descriptions_eval,
-        t5_model_name=getattr(args, 't5_model_name', 'google-t5/t5-base'),
         n_latent_tokens=n_latent_tokens,
         perceiver_d_model=perceiver_d_model,
         perceiver_n_heads=perceiver_n_heads,
         perceiver_n_layers=perceiver_n_layers,
         latent_decorr_weight=latent_decorr_weight,
-        film_conditioning=film_conditioning,
         p_drop_residual=getattr(args, 'p_drop_residual', None),
         # EDM — always use training scheduler type for model construction
         noise_schedule_type=model_scheduler_type,
@@ -301,21 +242,11 @@ def main():
     print(f"  Loading {state_key} weights")
     state_dict = checkpoint[state_key]
 
-    # Pre-register task_embeddings buffer if present in checkpoint
-    # (it's dynamically added via set_task_embeddings during training)
-    if 'task_embeddings' in state_dict and not hasattr(policy, 'task_embeddings'):
-        policy.register_buffer('task_embeddings', state_dict['task_embeddings'])
-
-    # Some buffers were added to encoders after older checkpoints were saved
-    # (e.g. primitive_encoder.task_id_offset). They are constructed correctly
-    # in the fresh model; tolerate them being absent in the checkpoint.
     missing, unexpected = policy.load_state_dict(state_dict, strict=False)
-    tolerable_missing = {'primitive_encoder.task_id_offset'}
-    real_missing = [k for k in missing if k not in tolerable_missing]
-    if real_missing or unexpected:
+    if missing or unexpected:
         raise RuntimeError(
             f"Error(s) in loading state_dict for DiffusionPolicy:\n"
-            f"  Missing keys:    {real_missing}\n"
+            f"  Missing keys:    {missing}\n"
             f"  Unexpected keys: {unexpected}")
 
     policy.to(device)
@@ -410,7 +341,6 @@ def main():
         max_steps=args.eval_max_steps,
         n_rollouts_per_task=n_rollouts,
         ori_dim=ori_dim,
-        task_embedding_format=task_embedding_format,
         compositional_demo_dataset=comp_demo_dataset,
         compose_n_demos=compose_n_demos,
         encoder_stride=encoder_stride,
@@ -458,9 +388,7 @@ def _make_batched_compose_forward(comp_model, chunk_size):
 
     def batched_forward(x, timestep, z, global_cond=None, cond=None, **kwargs):
         # Fall back to the original loop when it isn't safe/beneficial.
-        # (concat slot_mode is a single denoiser call — nothing to batch.)
-        if (comp_model.training or z.ndim != 3 or z.shape[1] <= 1
-                or getattr(comp_model, 'slot_mode', 'additive') != 'additive'):
+        if comp_model.training or z.ndim != 3 or z.shape[1] <= 1:
             return orig_forward(x, timestep, z,
                                 global_cond=global_cond, cond=cond, **kwargs)
         B, S = z.shape[0], z.shape[1]

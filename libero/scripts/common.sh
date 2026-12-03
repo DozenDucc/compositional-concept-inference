@@ -19,5 +19,5 @@ COIN_FLAGS="--arch transformer --batch_size 64 --gradient_accumulate_every 8 \
   --num_diffusion_steps 100 --num_inference_steps 100 --prediction_type epsilon \
   --scheduler_type ddpm --timestep_sampling uniform --timestep_bias_power 1.0 \
   --use_ema --ema_power 0.75 --lr 0.0001 --weight_decay 0.05 --transformer_weight_decay 0.05 \
-  --task_embedding_format none --eval_every 0 --eval_benchmark libero_90 \
+  --eval_every 0 --eval_benchmark libero_90 \
   --eval_max_steps 520 --eval_n_rollouts 20 --checkpoint_every 5 --num_workers 8"

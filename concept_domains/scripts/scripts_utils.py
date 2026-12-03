@@ -9,7 +9,7 @@ import diffuser.utils as utils
 
 
 class Parser(utils.Parser):
-    """Command-line parser shared by train.py, eval_train.py and learn_concepts.py.
+    """Command-line parser for train.py.
 
     The domain is ``--dataset object_rearrangement`` (default); the matching
     ``config/<dataset>.py`` is loaded unless ``--config`` is given. Any key of that config can be overridden on the

@@ -93,12 +93,11 @@ class ViTEncoder(nn.Module):
     """Single-image encoder using a pre-trained ViT backbone (DINOv2, SigLIP, SigLIP2).
 
     The backbone is frozen by default. A learned projection maps the
-    backbone's embedding to the desired output dimension. FiLM conditioning
-    is applied on the projection MLP.
+    backbone's embedding to the desired output dimension.
     """
 
     def __init__(self, input_shape, crop_shape=None, out_dim=64,
-                 vision_backbone='dinov2_vit_small', film_dim=0,
+                 vision_backbone='dinov2_vit_small',
                  freeze_backbone=True, pretrained=True):
         super().__init__()
         assert len(input_shape) == 3  # (C, H, W)
@@ -146,16 +145,6 @@ class ViTEncoder(nn.Module):
         self._patch_size = patch_size
         self._input_shape = input_shape
 
-        # FiLM conditioning on the projection output
-        self.film_dim = film_dim
-        self.film_generator = None
-        if film_dim > 0:
-            # scale + bias for the final out_dim features
-            self.film_generator = nn.Linear(film_dim, out_dim * 2)
-            # Zero-init so FiLM starts as identity: x * (1+0) + 0 = x
-            nn.init.zeros_(self.film_generator.weight)
-            nn.init.zeros_(self.film_generator.bias)
-
         # Use the model's own normalization stats (e.g. ImageNet for DINOv2,
         # [0.5,0.5,0.5] for SigLIP/SigLIP2)
         from timm.data import resolve_data_config
@@ -172,7 +161,7 @@ class ViTEncoder(nn.Module):
             self.backbone.eval()
         return self
 
-    def forward(self, x, film_cond=None):
+    def forward(self, x):
         # x: (B, C, H, W) in [-1, 1] (already normalized by dataset normalizer)
         if self.crop_randomizer is not None:
             x = self.crop_randomizer(x)
@@ -198,14 +187,7 @@ class ViTEncoder(nn.Module):
         else:
             features = self.backbone(x)
 
-        # Project with optional FiLM
-        out = self.projection(features)
-        if film_cond is not None and self.film_generator is not None:
-            sb = self.film_generator(film_cond)
-            scale, bias = sb.chunk(2, dim=-1)
-            out = out * (1 + scale) + bias
-
-        return out
+        return self.projection(features)
 
 
 class ResNetEncoder(nn.Module):
@@ -218,16 +200,8 @@ class ResNetEncoder(nn.Module):
         'resnet50': 2048,
     }
 
-    # Per-stage output channel dimensions
-    STAGE_DIMS = {
-        'resnet18': [64, 128, 256, 512],
-        'resnet34': [64, 128, 256, 512],
-        'resnet50': [256, 512, 1024, 2048],
-    }
-
     def __init__(self, input_shape, crop_shape=None, out_dim=64,
-                 use_group_norm=True, vision_backbone='resnet18',
-                 film_dim=0):
+                 use_group_norm=True, vision_backbone='resnet18'):
         super().__init__()
         assert len(input_shape) == 3  # (C, H, W)
         assert vision_backbone in self.BACKBONE_OUT_DIMS, \
@@ -256,47 +230,12 @@ class ResNetEncoder(nn.Module):
             self.crop_randomizer = CropRandomizer(
                 input_shape, crop_shape[0], crop_shape[1])
 
-        # FiLM conditioning: language embedding modulates features
-        # after each ResNet stage via learned scale + bias.
-        self.film_dim = film_dim
-        self.film_generators = None
-        if film_dim > 0:
-            stage_dims = self.STAGE_DIMS[vision_backbone]
-            self.film_generators = nn.ModuleList([
-                nn.Linear(film_dim, dim * 2)
-                for dim in stage_dims
-            ])
-            # Zero-init so FiLM starts as identity: x * (1+0) + 0 = x
-            for gen in self.film_generators:
-                nn.init.zeros_(gen.weight)
-                nn.init.zeros_(gen.bias)
-
-    def forward(self, x, film_cond=None):
+    def forward(self, x):
         # x: (B, C, H, W) in [0, 1]
-        # film_cond: optional (B, film_dim) language embedding for FiLM
         if self.crop_randomizer is not None:
             x = self.crop_randomizer(x)
 
-        if film_cond is not None and self.film_generators is not None:
-            # Manual forward through ResNet stages with FiLM
-            bb = self.backbone
-            x = bb.conv1(x)
-            x = bb.bn1(x)
-            x = bb.relu(x)
-            x = bb.maxpool(x)
-            for layer, film_gen in zip(
-                [bb.layer1, bb.layer2, bb.layer3, bb.layer4],
-                self.film_generators
-            ):
-                x = layer(x)
-                sb = film_gen(film_cond)
-                scale, bias = sb.chunk(2, dim=-1)
-                x = x * (1 + scale[..., None, None]) + bias[..., None, None]
-            x = bb.avgpool(x)
-            features = torch.flatten(x, 1)
-        else:
-            features = self.backbone(x)  # (B, backbone_out_dim)
-
+        features = self.backbone(x)  # (B, backbone_out_dim)
         return self.projection(features)  # (B, out_dim)
 
 
@@ -305,7 +244,7 @@ class MultiImageObsEncoder(nn.Module):
 
     def __init__(self, shape_meta, img_crop_shape=(76, 76),
                  img_encoder_out_dim=64, use_group_norm=True,
-                 vision_backbone='resnet18', film_dim=0,
+                 vision_backbone='resnet18',
                  freeze_backbone=True, pretrained=True):
         super().__init__()
 
@@ -330,7 +269,6 @@ class MultiImageObsEncoder(nn.Module):
                     crop_shape=img_crop_shape,
                     out_dim=img_encoder_out_dim,
                     vision_backbone=vision_backbone,
-                    film_dim=film_dim,
                     freeze_backbone=freeze_backbone,
                     pretrained=pretrained,
                 )
@@ -341,7 +279,6 @@ class MultiImageObsEncoder(nn.Module):
                     out_dim=img_encoder_out_dim,
                     use_group_norm=use_group_norm,
                     vision_backbone=vision_backbone,
-                    film_dim=film_dim,
                 )
 
         self.key_shape_map = {
@@ -357,14 +294,12 @@ class MultiImageObsEncoder(nn.Module):
             total_dim += int(shape_meta['obs'][key]['shape'][0])
         self._output_dim = total_dim
 
-    def forward(self, obs_dict, film_cond=None):
+    def forward(self, obs_dict):
         # obs_dict: {key: (B, *shape)}
-        # film_cond: optional (B, film_dim) language embedding for FiLM
         features = []
         for key in self.rgb_keys:
             enc_key = self._rgb_key_map[key]
-            features.append(self.rgb_encoders[enc_key](
-                obs_dict[key], film_cond=film_cond))
+            features.append(self.rgb_encoders[enc_key](obs_dict[key]))
         for key in self.low_dim_keys:
             features.append(obs_dict[key])
         return torch.cat(features, dim=-1)

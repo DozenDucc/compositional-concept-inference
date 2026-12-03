@@ -6,7 +6,7 @@ COIN learns a new task by inferring its concepts from demonstrations. A demonstr
 
 | Directory | Paper | Contents |
 | --- | --- | --- |
-| [`libero/`](libero) | Section 5 | LIBERO manipulation: full-data training, few-shot fine-tuning, evaluation, and the baselines and variants |
+| [`libero/`](libero) | Section 5 | LIBERO manipulation: full-data training, few-shot fine-tuning, and evaluation |
 | [`concept_domains/`](concept_domains) | Section 4 | Object rearrangement, including the composition-rule experiment; see its own README |
 
 ## LIBERO
@@ -44,19 +44,12 @@ Run the scripts from `libero/`, with `DATA` pointing at the dataset root and `OU
 | LIBERO-90, full data | `scripts/train_libero90.sh`, then `CKPT=$OUT/coin_libero90_rn50/checkpoint_epoch_0019.pt scripts/eval_libero90.sh` |
 | Few-shot base model | `scripts/pretrain_libero80.sh` (fine-tuning starts from epoch 19) |
 | Few-shot fine-tuning | `K=1 DRAW=draw0 scripts/finetune_heldout.sh`, then `CKPT=.../checkpoint_epoch_0049.pt K=1 DRAW=draw0 scripts/eval_heldout.sh` |
-| Baselines and variants | add the flags below to the matching training command |
+| Context-sampling variants | add the flags below to the matching training command |
 
 `draws/` holds the demonstration subsets for every budget: three draws at one demonstration (`draw0`–`draw2`) and two at 5, 10, and 25 (`drawA`, `drawB`). Evaluation of a few-shot run conditions the encoder only on the run's own demonstrations; `eval_heldout.sh` builds that pool with `tools/build_kdemo_pool.py`.
 
 | Variant | Flags added to the COIN command |
 | --- | --- |
-| Task label (one-hot) | `--task_embedding_format task_id --n_primitives 0 --compose_n_demos 0` |
-| Language, frozen T5 | `--task_embedding_format t5 --n_primitives 0 --compose_n_demos 0` |
-| Language, trainable T5 | `--encoder_type t5 --compose_n_demos 0` |
-| TecNets-style embedding | `--encoder_type tecnet --average_latents --tecnet_margin 0.1 --tecnet_loss_weight 1.0` |
-| Variational encoder | `--encoder_type vae --vae_kl_weight 1e-4` |
-| In-context (demonstration frames) | `--encoder_type frames` |
-| Concatenated latents | `--n_primitives 2 --latent_dim 64 --slot_mode concat` |
 | Context fixed to one demonstration pair | `--fixed_demo_indices` |
 | Context equal to the target trajectory | `--autoencode_context` |
 

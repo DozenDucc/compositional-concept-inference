@@ -35,7 +35,6 @@ class LiberoEvaluator:
                  n_rollouts_per_task=20,
                  success_hold_steps=10,
                  ori_dim=3,
-                 task_embedding_format='none',
                  compositional_demo_dataset=None,
                  compose_n_demos=0,
                  encoder_stride=10,
@@ -55,7 +54,6 @@ class LiberoEvaluator:
         self.rollout_start = rollout_start
         self.success_hold_steps = success_hold_steps
         self.ori_dim = ori_dim  # 3 = axis-angle, 4 = quaternion
-        self.task_embedding_format = task_embedding_format
 
         # Compositional demo support
         self.compositional_demo_dataset = compositional_demo_dataset
@@ -69,17 +67,6 @@ class LiberoEvaluator:
                     compositional_demo_dataset.get_task_hdf5_paths()):
                 name = os.path.basename(hdf5_path).replace('_demo.hdf5', '')
                 self._demo_task_name_to_id[name] = tid
-
-        # Pre-compute task embeddings for evaluation
-        self._task_embeddings = None
-        if task_embedding_format != 'none':
-            from models.task_embedder import compute_task_embeddings
-            descriptions = [
-                self.task_suite.get_task(i).language
-                for i in range(self.n_tasks)
-            ]
-            self._task_embeddings = compute_task_embeddings(
-                descriptions, task_embedding_format)
 
     def _resolve_demo_task_id(self, task_name):
         """Map a benchmark task name to the dataset's task_id."""
@@ -139,18 +126,9 @@ class LiberoEvaluator:
             task_name = task.name
             init_states = self.task_suite.get_task_init_states(task_idx)
 
-            # Compositional: produce conditioning latents once per task.
-            # For task_id / t5 encoders, look up by dataset task_id (no demos
-            # needed). For demo encoder, encode the demo trajectory.
+            # Compositional: encode the context demonstrations once per task.
             demo_latents = None
-            encoder_type = getattr(policy, 'encoder_type', 'mlp')
-            if (encoder_type in ('task_id', 't5')
-                    and getattr(policy, 'compositional', False)):
-                demo_task_id = self._resolve_demo_task_id(task_name)
-                tid_tensor = torch.tensor(
-                    [demo_task_id], dtype=torch.long, device=device)
-                demo_latents = policy.encode_task_id(tid_tensor)
-            elif (self.compositional_demo_dataset is not None
+            if (self.compositional_demo_dataset is not None
                     and self.compose_n_demos > 0):
                 # Map benchmark task name → dataset task_id (they may differ
                 # when the demo dataset is from a different benchmark split)
@@ -218,12 +196,8 @@ class LiberoEvaluator:
                         k: v.to(device) for k, v in stacked_obs.items()}
 
                     # Predict action chunk
-                    task_emb = None
-                    if self._task_embeddings is not None:
-                        task_emb = self._task_embeddings[task_idx].unsqueeze(0).to(device)
                     result = policy.predict_action(
-                        obs_dict, task_embedding=task_emb,
-                        demo_latents=demo_latents)
+                        obs_dict, demo_latents=demo_latents)
                     actions = result['action'][0].cpu().numpy()
 
                     # Execute action chunk

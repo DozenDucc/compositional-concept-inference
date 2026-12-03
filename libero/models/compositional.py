@@ -1,6 +1,5 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from models.unet1d import SinusoidalPosEmb
 
@@ -145,130 +144,6 @@ class PrimitiveEncoder(nn.Module):
         return z.reshape(-1, self.n_primitives, self.latent_dim)
 
 
-class T5LatentEncoder(nn.Module):
-    """Trainable T5 text encoder + linear projection. Drop-in replacement for
-    `PrimitiveEncoder` used as an ablation that holds the architecture
-    constant and varies only the encoder.
-
-    Input:  (B,) int64 task ids (used to index into pre-tokenised descriptions)
-    Output: (B, K, L) — same shape as PrimitiveEncoder.
-
-    The whole T5 stack is trainable. Tests whether the comp model's win is
-    reducible to "having a gradient-flowed conditioning encoder, regardless
-    of input modality" vs requiring the demo modality specifically.
-    """
-
-    def __init__(self, descriptions, n_primitives, latent_dim,
-                 model_name='google-t5/t5-base', demo_horizon=None):
-        super().__init__()
-        from transformers import T5Tokenizer, T5EncoderModel
-
-        self.num_tasks = len(descriptions)
-        self.n_primitives = n_primitives
-        self.latent_dim = latent_dim
-        self.demo_horizon = demo_horizon  # API compat (unused)
-        self.model_name = model_name
-
-        self.t5 = T5EncoderModel.from_pretrained(model_name)
-        tokenizer = T5Tokenizer.from_pretrained(model_name)
-        tokens = tokenizer(descriptions, padding=True, truncation=True,
-                           return_tensors='pt')
-        # Buffers move with .to(device); not trained.
-        self.register_buffer('input_ids', tokens['input_ids'])
-        self.register_buffer('attention_mask', tokens['attention_mask'])
-
-        t5_dim = self.t5.config.hidden_size
-        self.proj = nn.Linear(t5_dim, n_primitives * latent_dim)
-        # Init proj to small variance so initial latent norm is reasonable
-        nn.init.normal_(self.proj.weight, std=0.02)
-        nn.init.zeros_(self.proj.bias)
-
-    def forward(self, task_ids):
-        # task_ids: (B,) int64; encode only the unique ids in the batch
-        if task_ids.dtype != torch.long:
-            task_ids = task_ids.long()
-        unique_ids, inverse = torch.unique(task_ids, return_inverse=True)
-        ids = self.input_ids[unique_ids]
-        mask = self.attention_mask[unique_ids]
-        out = self.t5(input_ids=ids, attention_mask=mask).last_hidden_state
-        # (n_unique, seq, hidden) — mean-pool over non-padding tokens
-        m = mask.unsqueeze(-1).float()
-        pooled = (out * m).sum(dim=1) / m.sum(dim=1).clamp(min=1.0)
-        proj = self.proj(pooled)  # (n_unique, K*L)
-        z = proj[inverse]         # (B, K*L)
-        return z.view(-1, self.n_primitives, self.latent_dim)
-
-
-class TaskIdEncoder(nn.Module):
-    """Direct per-task embedding lookup. Drop-in replacement for
-    `PrimitiveEncoder` used as an ablation that holds the architecture
-    constant and varies only the encoder.
-
-    Input:  (B,) int64 task ids
-    Output: (B, K, L) — same shape as PrimitiveEncoder, plugs into the
-            same z_proj / CompositionalDenoiser pathway.
-
-    Pure trainable lookup table — no demos at training or test. Tests whether
-    the comp model's win is reducible to "having a gradient-flowed per-task
-    conditioning vector" (in which case this should match comp on training
-    tasks) vs requiring the demo modality specifically (in which case the
-    pretrained demo-encoder representations carry information this lookup
-    cannot).
-    """
-
-    def __init__(self, num_tasks, n_primitives, latent_dim,
-                 init_std=0.5, demo_horizon=None, task_id_offset=0):
-        super().__init__()
-        self.num_tasks = num_tasks
-        self.n_primitives = n_primitives
-        self.latent_dim = latent_dim
-        # demo_horizon kept for API compatibility with PrimitiveEncoder; unused.
-        self.demo_horizon = demo_horizon
-        self.embeddings = nn.Embedding(num_tasks, n_primitives * latent_dim)
-        nn.init.normal_(self.embeddings.weight, std=init_std)
-        # task_id_offset: added to dataset task_id before lookup. Used at
-        # finetune time when the FT dataset emits 0..K-1 but those tasks
-        # correspond to embedding rows offset..offset+K-1 (i.e. the new rows
-        # added on top of the pretrained N tasks).
-        self.register_buffer(
-            'task_id_offset',
-            torch.tensor(int(task_id_offset), dtype=torch.long))
-
-    def expand_for_finetune(self, new_num_tasks, init_strategy='random'):
-        """Grow the embedding table for new tasks (e.g., heldout finetune).
-
-        init_strategy: 'random' (gaussian, matches __init__) or 'mean'
-        (initialize new rows from the mean of existing rows).
-        """
-        if new_num_tasks <= self.num_tasks:
-            return
-        old_w = self.embeddings.weight.data
-        new_emb = nn.Embedding(new_num_tasks,
-                               self.n_primitives * self.latent_dim).to(old_w.device)
-        if init_strategy == 'random':
-            nn.init.normal_(new_emb.weight,
-                            std=old_w.std().item())
-        elif init_strategy == 'mean':
-            nn.init.normal_(new_emb.weight,
-                            std=old_w.std().item())
-            mean_row = old_w.mean(dim=0)
-            with torch.no_grad():
-                new_emb.weight[self.num_tasks:] = mean_row
-        with torch.no_grad():
-            new_emb.weight[:self.num_tasks] = old_w
-        self.embeddings = new_emb
-        self.num_tasks = new_num_tasks
-
-    def forward(self, task_ids):
-        # task_ids: (B,) int64 indices into the embedding table.
-        # task_id_offset is added before lookup (used in finetune to map
-        # heldout-dataset task_ids 0..K-1 onto embedding rows N..N+K-1).
-        if task_ids.dtype != torch.long:
-            task_ids = task_ids.long()
-        z = self.embeddings(task_ids + self.task_id_offset)
-        return z.view(-1, self.n_primitives, self.latent_dim)
-
-
 class PerceiverPrimitiveEncoder(nn.Module):
     """Encodes a demonstration trajectory into K groups of M latent tokens
     using learnable cross-attention queries (Perceiver-style).
@@ -338,165 +213,6 @@ class PerceiverPrimitiveEncoder(nn.Module):
                          self.latent_dim)
 
 
-class FrameTokenEncoder(nn.Module):
-    """In-context control: no latent bottleneck at all. Each (strided) demo
-    frame feature is linearly projected to one conditioning token; the full
-    token sequence conditions the denoiser in a SINGLE call (K=1 group of
-    demo_horizon tokens through the CompositionalDenoiser multi-token path).
-
-    Drop-in replacement for `PrimitiveEncoder` that isolates what the
-    K-latent bottleneck contributes: same denoiser, same demo features, same
-    cross-demo combination rule (per-demo calls averaged), but the task
-    conditioning is raw per-frame content instead of pooled concept latents.
-
-    Input:  (B, demo_horizon, obs_feat_dim)
-    Output: (B, 1, demo_horizon, latent_dim)
-    """
-
-    def __init__(self, input_dim, latent_dim, demo_horizon,
-                 n_primitives=1, hidden_dim=None):
-        super().__init__()
-        assert n_primitives == 1, \
-            "FrameTokenEncoder is a K=1 control (one group of frame tokens)"
-        self.n_primitives = 1
-        self.latent_dim = latent_dim
-        self.n_latent_tokens = demo_horizon
-        self.demo_horizon = demo_horizon
-        self.proj = nn.Linear(input_dim, latent_dim)
-        self.norm = nn.LayerNorm(latent_dim)
-        self.pos_emb = SinusoidalPosEmb(latent_dim)
-
-    def forward(self, x):
-        """
-        x: (B, demo_horizon, obs_feat_dim)
-        returns: (B, 1, demo_horizon, latent_dim)
-        """
-        B, T, _ = x.shape
-        z = self.norm(self.proj(x))                             # (B, T, L)
-        positions = torch.arange(T, device=x.device, dtype=torch.float32)
-        z = z + self.pos_emb(positions).unsqueeze(0)            # (B, T, L)
-        return z.unsqueeze(1)                                   # (B, 1, T, L)
-
-
-class TecNetEncoder(nn.Module):
-    """TecNets-style task-embedding baseline (James et al. 2018), matched to
-    our architecture: an embedding MLP over the demo's FIRST and LAST frame
-    features (same shared vision encoder as the reference runs) producing a
-    single L2-normalized task embedding ("sentence"). Trained jointly with
-    the denoising objective plus the TecNets hinge margin loss
-    (`tecnet_margin_loss` below, applied in DiffusionPolicy.compute_loss).
-
-    Drop-in replacement for `PrimitiveEncoder` with K=1: same (B, 1, L)
-    output, same z_proj/CompositionalDenoiser pathway. Use with
-    --average_latents so the cross-demo sentence is the mean embedding;
-    `renormalize_composed` asks the policy to re-normalize after that mean
-    (TecNets: s = normalize(mean of per-demo embeddings)).
-
-    Input:  (B, demo_horizon, obs_feat_dim)
-    Output: (B, 1, L), unit-norm rows
-    """
-
-    def __init__(self, input_dim, latent_dim, demo_horizon,
-                 n_primitives=1, hidden_dim=1024):
-        super().__init__()
-        assert n_primitives == 1, \
-            "TecNetEncoder is a monolithic task-embedding baseline (K=1)"
-        self.n_primitives = 1
-        self.latent_dim = latent_dim
-        self.demo_horizon = demo_horizon
-        self.renormalize_composed = True
-        self.net = nn.Sequential(
-            nn.Linear(2 * input_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, latent_dim),
-        )
-
-    def forward(self, x):
-        # x: (B, T, D). Demo padding repeats the final real frame, so
-        # x[:, -1] is the last real frame's features.
-        z = self.net(torch.cat([x[:, 0, :], x[:, -1, :]], dim=-1))
-        z = F.normalize(z, dim=-1)
-        return z.unsqueeze(1)  # (B, 1, L)
-
-
-def tecnet_margin_loss(per_demo_z, task_ids, margin=0.1):
-    """TecNets hinge embedding loss over a batch.
-
-    Each sample carries N>=2 embeddings of demos of the SAME task. Uses
-    demo 0 as the support "sentence" s and the last demo as the query q.
-    For every pair of samples (i, j) with different tasks:
-        max(0, margin - s_i.q_i + s_j.q_i)
-    averaged over all different-task pairs.
-
-    Args:
-        per_demo_z: (B, N, K, L) or (B, N, L) per-demo latents (pre-average)
-        task_ids: (B,) int64
-    Returns: scalar loss
-    """
-    B, N = per_demo_z.shape[:2]
-    assert N >= 2, "tecnet_margin_loss requires >=2 context demos per sample"
-    z = F.normalize(per_demo_z.reshape(B, N, -1), dim=-1)
-    s = z[:, 0]    # (B, D) sentences
-    q = z[:, -1]   # (B, D) queries
-    pos = (s * q).sum(dim=-1)              # (B,)
-    sim = q @ s.t()                        # (B_query, B_sentence)
-    diff_task = (task_ids.view(-1, 1) != task_ids.view(1, -1)).float()
-    hinge = (margin - pos.view(-1, 1) + sim).clamp(min=0.0) * diff_task
-    return hinge.sum() / diff_task.sum().clamp(min=1.0)
-
-
-class VAEPrimitiveEncoder(nn.Module):
-    """Variational demo-encoder baseline: same MLP trunk as the reference
-    `PrimitiveEncoder` (flat pooling) but the head emits (mu, logvar) per
-    latent dim. Training samples z by reparameterization and stashes the
-    KL(q(z|demo) || N(0, I)) term in `self._kl_terms` (drained and weighted
-    in DiffusionPolicy.compute_loss); eval uses z = mu deterministically.
-
-    The denoising objective is the reconstruction term, so this is the
-    demonstration-VAE task-embedding baseline at matched capacity.
-
-    Input:  (B, demo_horizon, obs_feat_dim)
-    Output: (B, K, L)
-    """
-
-    def __init__(self, input_dim, n_primitives, latent_dim,
-                 demo_horizon, hidden_dim=1024):
-        super().__init__()
-        self.n_primitives = n_primitives
-        self.latent_dim = latent_dim
-        self.demo_horizon = demo_horizon
-        self._kl_terms = []
-        self.net = nn.Sequential(
-            nn.Linear(input_dim * demo_horizon, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, 2 * n_primitives * latent_dim),
-        )
-
-    def forward(self, x):
-        # x: (B, T, D) -> flat pooling like the reference encoder
-        out = self.net(x.reshape(x.shape[0], -1))  # (B, 2*K*L)
-        mu, logvar = out.chunk(2, dim=-1)
-        logvar = logvar.clamp(min=-10.0, max=10.0)
-        if self.training:
-            std = (0.5 * logvar).exp()
-            z = mu + std * torch.randn_like(std)
-            # KL per sample summed over K*L dims, then batch-mean
-            kl = (-0.5 * (1 + logvar - mu.pow(2) - logvar.exp())
-                  ).sum(dim=-1).mean()
-            self._kl_terms.append(kl)
-        else:
-            z = mu
-        return z.reshape(-1, self.n_primitives, self.latent_dim)
-
-
 def latent_decorrelation_loss(z):
     """Penalize covariance between primitive slots across the batch.
 
@@ -537,28 +253,12 @@ class CompositionalDenoiser(nn.Module):
 
     def __init__(self, base_denoiser, n_primitives, latent_dim,
                  arch='unet', cond_dim=None, per_primitive_z_proj=False,
-                 compose_norm='legacy', slot_dropout=0.0,
-                 slot_mode='additive'):
+                 compose_norm='legacy', slot_dropout=0.0):
         super().__init__()
         self.base_denoiser = base_denoiser
         self.n_primitives = n_primitives
         self.latent_dim = latent_dim
         self.arch = arch
-        # slot_mode: 'additive' (default) = one denoiser call per
-        # latent, noise predictions summed. 'concat' = the K slots of each
-        # demo are CONCATENATED into a single (K*L)-dim conditioning vector
-        # (one token per demo) and ALL tokens are consumed by ONE denoiser
-        # call, with no additive per-concept denoising (the
-        # non-additive baseline).
-        assert slot_mode in ('additive', 'concat'), slot_mode
-        if slot_mode == 'concat':
-            assert arch == 'transformer', \
-                "slot_mode='concat' is implemented for the transformer arch"
-            assert not per_primitive_z_proj, \
-                "slot_mode='concat' uses a single z_proj over K*L dims"
-            assert slot_dropout == 0.0, \
-                "slot_dropout is an additive-composition mechanism"
-        self.slot_mode = slot_mode
         # compose_norm: 'legacy' = raw sum, rescaled by K/S only when the
         # latent count S differs from n_primitives;
         # 'mean' = divide by the number of composed predictions; 'invsqrt' =
@@ -582,9 +282,6 @@ class CompositionalDenoiser(nn.Module):
                     nn.Linear(latent_dim, cond_dim)
                     for _ in range(n_primitives)
                 ])
-            elif slot_mode == 'concat':
-                # One projection over the concatenated K slots (K*L dims)
-                self.z_proj = nn.Linear(n_primitives * latent_dim, cond_dim)
             else:
                 self.z_proj = nn.Linear(latent_dim, cond_dim)
 
@@ -606,24 +303,6 @@ class CompositionalDenoiser(nn.Module):
         Returns:
             eps_sum: same shape as x (sum of K primitive predictions)
         """
-        if self.slot_mode == 'concat':
-            # NON-ADDITIVE path: concatenate the K slots of each demo into
-            # one (K*L)-dim vector -> one conditioning token per demo -> a
-            # SINGLE denoiser call consuming all tokens. No eps summation.
-            assert z.ndim == 3, \
-                "slot_mode='concat' expects (B, S, L) latents"
-            B, S, L = z.shape
-            K = self.n_primitives
-            assert S % K == 0, \
-                f"latent count {S} not a multiple of n_primitives {K}"
-            z_groups = z.reshape(B, S // K, K * L)     # (B, N_demos, K*L)
-            z_tokens = self.z_proj(z_groups)           # (B, N_demos, cond)
-            if cond is not None:
-                combined = torch.cat([z_tokens, cond], dim=1)
-            else:
-                combined = z_tokens
-            return self.base_denoiser(x, timestep, cond=combined, **kwargs)
-
         S = z.shape[1]
         # Per-sample latent mask for stochastic-subset composition
         # (training only; eval always composes every latent).

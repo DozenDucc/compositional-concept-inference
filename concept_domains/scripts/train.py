@@ -1,9 +1,8 @@
-"""Train COIN (or the FTL-IGM baseline) on object rearrangement.
+"""Train COIN on object rearrangement.
 
 COIN, object rearrangement (permutation-invariant demonstration-set encoder +
 compositional MLP denoiser):
     python scripts/train.py --dataset object_rearrangement --use_set_encoder True
-FTL-IGM baseline (T5 language conditioning): omit both flags.
 
 Any key of config/<dataset>.py can be overridden on the command line.
 """
@@ -227,41 +226,7 @@ if __name__ == "__main__":
             mid_timestep_end=getattr(args, 'mid_timestep_end', None),
         )
     else:
-        dim_mults = _parse_dim_mults(args.dim_mults)
-        model_config = utils.Config(
-            args.model,
-            savepath=(args.savepath, 'model_config.pkl'),
-            horizon=args.horizon,
-            transition_dim=observation_dim + action_dim, #output
-            cond_dim=dataset.cond_dim,
-            obs_cond_dim=dataset.obs_cond_dim, #input
-            dim_mults=dim_mults,
-            attention=args.attention,
-            device=args.device,
-        )
-        diffusion_config = utils.Config(
-            args.diffusion,
-            savepath=(args.savepath, 'diffusion_config.pkl'),
-            horizon=args.horizon,
-            observation_dim=observation_dim,
-            action_dim=action_dim,
-            n_timesteps=args.n_diffusion_steps,
-            loss_type=args.loss_type,
-            clip_denoised=args.clip_denoised,
-            predict_epsilon=args.predict_epsilon,
-            ## loss weighting
-            action_weight=args.action_weight,
-            loss_weights=args.loss_weights,
-            loss_discount=args.loss_discount,
-            late_timestep_weight=getattr(args, 'late_timestep_weight', 1.0),
-            late_timestep_linear_steps=getattr(args, 'late_timestep_linear_steps', 0),
-            mid_timestep_weight=getattr(args, 'mid_timestep_weight', 1.0),
-            mid_timestep_start=getattr(args, 'mid_timestep_start', None),
-            mid_timestep_end=getattr(args, 'mid_timestep_end', None),
-            device=args.device,
-        )
-        model = model_config()
-        diffusion = diffusion_config(model)
+        raise ValueError('Choose a model with --use_set_encoder True or --use_compositional True.')
 
     trainer_kwargs = dict(
         train_batch_size=args.batch_size,

@@ -41,7 +41,6 @@ def save_training_config(args):
     lines.append("")
     lines.append(f"Architecture:        {args.arch}")
     lines.append(f"Timestep sampling:   {args_dict.get('timestep_sampling', 'uniform')}")
-    lines.append(f"Task embedding:      {args_dict.get('task_embedding_format', 'none')}")
     lines.append("")
 
     # Launch command
@@ -321,15 +320,6 @@ def parse_args():
     parser.add_argument('--wandb_name', type=str, default=None,
                         help='WandB run name')
 
-    # Task embedding
-    parser.add_argument('--task_embedding_format', type=str, default='none',
-                        choices=['none', 'clip', 'bert', 't5', 'siglip', 'siglip2', 'gemma',
-                                 'task_id'],
-                        help='Task embedding format (default: none = no task conditioning). '
-                             '"task_id" = one-hot N-way discrete task ID baseline.')
-    parser.add_argument('--task_embedding_proj_dim', type=int, default=128,
-                        help='Projection dimension for task embeddings')
-
     # Compositional model
     parser.add_argument('--n_primitives', type=int, default=0,
                         help='Number of primitive latent slots K (0=disabled)')
@@ -371,23 +361,6 @@ def parse_args():
                         help='Training-time probability of dropping each '
                              'latent slot per sample (>=1 always kept); '
                              'requires --compose_norm mean or invsqrt')
-    parser.add_argument('--slot_mode', type=str, default='additive',
-                        choices=['additive', 'concat'],
-                        help='additive (default): one denoiser call per '
-                             'latent, noise predictions summed. concat: the '
-                             'K slots of each demo are concatenated into one '
-                             'K*L conditioning vector (one token per demo) '
-                             'consumed by a SINGLE denoiser call — the '
-                             'non-additive baseline.')
-    parser.add_argument('--tecnet_margin', type=float, default=0.1,
-                        help='Hinge margin for the TecNets embedding loss '
-                             '(used with --encoder_type tecnet)')
-    parser.add_argument('--tecnet_loss_weight', type=float, default=1.0,
-                        help='Weight of the TecNets embedding loss relative '
-                             'to the denoising loss')
-    parser.add_argument('--vae_kl_weight', type=float, default=1e-4,
-                        help='beta for the KL term of --encoder_type vae '
-                             '(KL summed over latent dims, batch-mean)')
     parser.add_argument('--demo_cache_refresh_steps', type=int, default=256,
                         help='Refresh demo feature cache every N steps '
                              '(0=disable caching, encode demos every step)')
@@ -408,31 +381,9 @@ def parse_args():
                              '(context = target), the autoencoding setting. '
                              'Mutually exclusive with --fixed_demo_indices.')
     parser.add_argument('--encoder_type', type=str, default='mlp',
-                        choices=['mlp', 'perceiver', 'task_id', 't5', 'frames',
-                                 'tecnet', 'vae'],
-                        help='Primitive encoder type: mlp (default) or '
-                             'perceiver (cross-attention queries) or '
-                             'task_id (per-task learnable embedding lookup) or '
-                             't5 (trainable T5 text encoder + linear projection) or '
-                             'frames (in-context control: strided demo frames '
-                             'as conditioning tokens, no latent bottleneck; '
-                             'requires n_primitives=1) or '
-                             'tecnet (TecNets baseline: first+last-frame '
-                             'embedding MLP, L2-normalized, hinge margin loss; '
-                             'use with --average_latents, requires '
-                             'n_primitives=1) or '
-                             'vae (variational demo encoder: mu/logvar head, '
-                             'reparameterized z + beta*KL)')
-    parser.add_argument('--t5_model_name', type=str, default='google-t5/t5-base',
-                        help='Hugging Face name for the T5 encoder when '
-                             '--encoder_type=t5 (e.g. t5-small, t5-base)')
-    parser.add_argument('--expand_task_id_table', action='store_true', default=False,
-                        help='Used at finetune time with --encoder_type=task_id: '
-                             'grow the embedding table to num_pretrain + num_FT '
-                             'tasks; new rows are randomly initialised, old rows '
-                             'are copied from the checkpoint, and a task_id_offset '
-                             'of num_pretrain is set so the FT dataset\'s task_ids '
-                             '0..K-1 land on the new rows.')
+                        choices=['mlp', 'perceiver'],
+                        help='Demonstration encoder: mlp (default) or '
+                             'perceiver (cross-attention queries)')
     parser.add_argument('--n_latent_tokens', type=int, default=4,
                         help='Number of latent tokens per primitive '
                              '(used with encoder_type=perceiver)')
@@ -459,12 +410,6 @@ def parse_args():
                         help='Probability of zeroing out image features during '
                              'training (keeps low-dim proprioception). Forces '
                              'the denoiser to use latents for task identification.')
-
-    # FiLM vision conditioning
-    parser.add_argument('--film_conditioning', action='store_true', default=False,
-                        help='Apply FiLM conditioning to the vision encoder '
-                             'using the task language embedding. Requires '
-                             '--task_embedding_format to be set.')
 
     # Separate residual/MLP dropout for transformer
     parser.add_argument('--p_drop_residual', type=float, default=None,
@@ -530,12 +475,6 @@ def main():
             "Error: --normalizer_dataset_dir and --finetune_refit_normalizer "
             "are mutually exclusive (both control normalizer source)")
 
-    # FiLM conditioning validation
-    if args.film_conditioning and args.task_embedding_format == 'none':
-        raise SystemExit(
-            "Error: --film_conditioning requires --task_embedding_format "
-            "to be set (e.g., clip, t5, bert)")
-
     # Append timestamp to output_dir and wandb_name
     from datetime import datetime
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -582,10 +521,8 @@ def main():
         },
         'action': {'shape': (7,)}
     }
-    # Demo feature cache only makes sense for demo encoders (not task_id / t5).
     use_demo_cache = (args.n_primitives > 0
-                      and args.demo_cache_refresh_steps > 0
-                      and args.encoder_type not in ('task_id', 't5'))
+                      and args.demo_cache_refresh_steps > 0)
     demo_indices_map = None
     if args.demo_indices_file:
         with open(args.demo_indices_file) as _f:
@@ -698,38 +635,13 @@ def main():
             persistent_workers=args.num_workers > 0
         )
 
-    # Task embeddings
-    task_embedding_dim = 0
-    task_embeddings_tensor = None
-    if args.task_embedding_format != 'none':
-        from models.task_embedder import compute_task_embeddings, EMBEDDING_DIMS
-        from libero.libero.benchmark import grab_language_from_filename
-        task_hdf5_paths = dataset.get_task_hdf5_paths()
-        descriptions = [
-            grab_language_from_filename(
-                os.path.basename(p).replace('_demo.hdf5', '.bddl'))
-            for p in task_hdf5_paths
-        ]
-        print(f"\nComputing {args.task_embedding_format} embeddings "
-              f"for {len(descriptions)} tasks...")
-        task_embeddings_tensor = compute_task_embeddings(
-            descriptions, args.task_embedding_format, device=device)
-        if args.task_embedding_format == 'task_id':
-            # One-hot dim = number of tasks; resolved at runtime, not in EMBEDDING_DIMS
-            task_embedding_dim = task_embeddings_tensor.shape[1]
-        else:
-            task_embedding_dim = EMBEDDING_DIMS[args.task_embedding_format]
-        print(f"  Embedding shape: {task_embeddings_tensor.shape}")
-
     # Vision encoder
-    film_dim = task_embedding_dim if args.film_conditioning else 0
     obs_encoder = MultiImageObsEncoder(
         shape_meta=shape_meta,
         img_crop_shape=tuple(args.crop_shape),
         img_encoder_out_dim=args.img_encoder_out_dim,
         use_group_norm=args.use_group_norm,
         vision_backbone=args.vision_backbone,
-        film_dim=film_dim,
         freeze_backbone=args.freeze_vision_backbone,
     )
 
@@ -781,46 +693,6 @@ def main():
     if demo_obs_horizon is not None:
         args.demo_obs_horizon = demo_obs_horizon
 
-    # Number of unique tasks (used by task_id encoder)
-    num_tasks_for_encoder = None
-    task_id_offset_for_encoder = 0
-    if args.encoder_type == 'task_id':
-        ft_dataset_n_tasks = int(
-            len(set(int(t) for t in dataset._episode_task_ids)))
-        if args.expand_task_id_table:
-            assert args.finetune_from is not None, \
-                "--expand_task_id_table only meaningful with --finetune_from"
-            ft_ckpt = torch.load(args.finetune_from, map_location='cpu')
-            ckpt_args_obj = ft_ckpt['args']
-            if isinstance(ckpt_args_obj, dict):
-                ckpt_n_tasks = ckpt_args_obj.get('num_tasks')
-            else:
-                ckpt_n_tasks = getattr(ckpt_args_obj, 'num_tasks', None)
-            assert ckpt_n_tasks is not None, \
-                "Checkpoint args missing num_tasks; cannot expand"
-            num_tasks_for_encoder = int(ckpt_n_tasks) + ft_dataset_n_tasks
-            task_id_offset_for_encoder = int(ckpt_n_tasks)
-            print(f"  task_id encoder: expanding {ckpt_n_tasks} -> "
-                  f"{num_tasks_for_encoder} (offset={task_id_offset_for_encoder})")
-        else:
-            num_tasks_for_encoder = ft_dataset_n_tasks
-            print(f"  task_id encoder: num_tasks = {num_tasks_for_encoder}")
-        args.num_tasks = num_tasks_for_encoder
-        args.task_id_offset = task_id_offset_for_encoder
-
-    # Task descriptions (used by t5 encoder)
-    task_descriptions_for_encoder = None
-    if args.encoder_type == 't5':
-        from libero.libero.benchmark import grab_language_from_filename
-        task_hdf5_paths = dataset.get_task_hdf5_paths()
-        task_descriptions_for_encoder = [
-            grab_language_from_filename(
-                os.path.basename(p).replace('_demo.hdf5', '.bddl'))
-            for p in task_hdf5_paths
-        ]
-        print(f"  t5 encoder: {len(task_descriptions_for_encoder)} descriptions, "
-              f"e.g.: '{task_descriptions_for_encoder[0]}'")
-
     # Policy
     policy = DiffusionPolicy(
         shape_meta=shape_meta,
@@ -848,9 +720,6 @@ def main():
         # Timestep sampling
         timestep_sampling=args.timestep_sampling,
         timestep_bias_power=args.timestep_bias_power,
-        # Task embedding
-        task_embedding_dim=task_embedding_dim,
-        task_embedding_proj_dim=args.task_embedding_proj_dim,
         # Compositional model
         n_primitives=args.n_primitives,
         latent_dim=args.latent_dim,
@@ -859,10 +728,6 @@ def main():
         average_latents=args.average_latents,
         compose_norm=args.compose_norm,
         slot_dropout=args.slot_dropout,
-        slot_mode=args.slot_mode,
-        tecnet_margin=args.tecnet_margin,
-        tecnet_loss_weight=args.tecnet_loss_weight,
-        vae_kl_weight=args.vae_kl_weight,
         demo_obs_horizon=demo_obs_horizon,
         encoder_hidden_dim=args.encoder_hidden_dim,
         segment_demos=args.segment_demos,
@@ -870,17 +735,12 @@ def main():
         separate_encoders=args.separate_encoders,
         per_primitive_z_proj=args.per_primitive_z_proj,
         encoder_type=args.encoder_type,
-        num_tasks=num_tasks_for_encoder,
-        task_id_offset=task_id_offset_for_encoder if args.encoder_type == 'task_id' else 0,
-        task_descriptions=task_descriptions_for_encoder,
-        t5_model_name=getattr(args, 't5_model_name', 'google-t5/t5-base'),
         n_latent_tokens=args.n_latent_tokens,
         perceiver_d_model=args.perceiver_d_model,
         perceiver_n_heads=args.perceiver_n_heads,
         perceiver_n_layers=args.perceiver_n_layers,
         latent_decorr_weight=args.latent_decorr_weight,
         obs_image_dropout=args.obs_image_dropout,
-        film_conditioning=args.film_conditioning,
         p_drop_residual=args.p_drop_residual,
         # EDM
         noise_schedule_type=args.scheduler_type,
@@ -894,8 +754,6 @@ def main():
     )
 
     policy.set_normalizer(normalizer)
-    if task_embeddings_tensor is not None:
-        policy.set_task_embeddings(task_embeddings_tensor)
 
     # Print model info
     # Apply freezing flags BEFORE optimizer construction so frozen params
@@ -987,50 +845,14 @@ def main():
                 k: v.clone() for k, v in policy.normalizer.state_dict().items()
             }
 
-        # Load model weights (filter task_embeddings — recomputed for new tasks).
-        # Buffers and parameters that need special FT handling are filtered out
-        # of the checkpoint state-dict and applied separately below:
-        #   - task_embeddings (legacy frozen buffer)
-        #   - primitive_encoder.input_ids / attention_mask  (T5 encoder; tokens
-        #     differ per dataset and are reconstructed at __init__)
-        #   - primitive_encoder.embeddings.weight when --expand_task_id_table:
-        #     pretrained 80 rows are pasted into the first 80 rows of the
-        #     larger 80+10=90 embedding; the new rows keep their fresh init.
-        #   - primitive_encoder.task_id_offset (set from CLI; checkpoint may
-        #     lack this buffer if pretrained before it was added).
-        skip_keys = {'task_embeddings'}
-        if args.encoder_type == 't5':
-            skip_keys |= {'primitive_encoder.input_ids',
-                          'primitive_encoder.attention_mask'}
-        if args.encoder_type == 'task_id':
-            skip_keys |= {'primitive_encoder.task_id_offset'}
-        if args.encoder_type == 'task_id' and args.expand_task_id_table:
-            skip_keys |= {'primitive_encoder.embeddings.weight'}
-
-        ckpt_state = {k: v for k, v in checkpoint['model'].items()
-                      if k not in skip_keys}
-        missing, unexpected = policy.load_state_dict(ckpt_state, strict=False)
-
-        # Manually paste pretrained task_id rows into the larger table
-        if args.encoder_type == 'task_id' and args.expand_task_id_table:
-            pre_w = checkpoint['model'].get('primitive_encoder.embeddings.weight')
-            if pre_w is not None:
-                with torch.no_grad():
-                    n_pre = pre_w.shape[0]
-                    policy.primitive_encoder.embeddings.weight[:n_pre].copy_(pre_w.to(
-                        policy.primitive_encoder.embeddings.weight.device))
-                print(f"  task_id: copied pretrained {n_pre} rows into expanded "
-                      f"table; rows {n_pre}.. left at fresh init")
-
-        # Filter buffer keys out of the missing/unexpected report
-        ignored_missing = skip_keys
-        real_missing = [k for k in missing if k not in ignored_missing]
-        real_unexpected = [k for k in unexpected if k not in ignored_missing]
-        if real_missing or real_unexpected:
+        # Load model weights
+        missing, unexpected = policy.load_state_dict(
+            checkpoint['model'], strict=False)
+        if missing or unexpected:
             raise RuntimeError(
                 f"Architecture mismatch with --finetune_from checkpoint.\n"
-                f"  Missing keys:    {real_missing}\n"
-                f"  Unexpected keys: {real_unexpected}\n"
+                f"  Missing keys:    {missing}\n"
+                f"  Unexpected keys: {unexpected}\n"
                 f"Ensure architecture flags match the source training run.")
 
         # Restore fresh normalizer if not using checkpoint's
@@ -1043,21 +865,9 @@ def main():
         else:
             print("  Normalizer: kept from checkpoint")
 
-        # Load EMA weights — same skip_keys filtering as the main model load
-        # (size mismatches in encoder buffers/weights would otherwise raise).
+        # Load EMA weights
         if args.use_ema and 'ema_model' in checkpoint:
-            ema_state = {k: v for k, v in checkpoint['ema_model'].items()
-                         if k not in skip_keys}
-            ema_model.load_state_dict(ema_state, strict=False)
-            # Manually paste pretrained task_id rows into the larger EMA table
-            if args.encoder_type == 'task_id' and args.expand_task_id_table:
-                pre_w = checkpoint['ema_model'].get(
-                    'primitive_encoder.embeddings.weight')
-                if pre_w is not None:
-                    with torch.no_grad():
-                        n_pre = pre_w.shape[0]
-                        ema_model.primitive_encoder.embeddings.weight[:n_pre].copy_(
-                            pre_w.to(ema_model.primitive_encoder.embeddings.weight.device))
+            ema_model.load_state_dict(checkpoint['ema_model'], strict=False)
             if fresh_normalizer_state is not None:
                 ema_model.normalizer.load_state_dict(fresh_normalizer_state)
             ema.optimization_step = 0
@@ -1101,7 +911,6 @@ def main():
                 max_steps=args.eval_max_steps,
                 n_rollouts_per_task=args.eval_n_rollouts,
                 ori_dim=ori_dim,
-                task_embedding_format=args.task_embedding_format,
                 compositional_demo_dataset=dataset if args.n_primitives > 0 else None,
                 compose_n_demos=args.compose_n_demos,
                 encoder_stride=args.encoder_stride,
@@ -1170,13 +979,8 @@ def main():
             global_step += 1
 
         avg_loss = np.mean(train_losses)
-        aux = ''
-        if getattr(policy, '_last_kl', None) is not None:
-            aux += f', kl={policy._last_kl:.4f}'
-        if getattr(policy, '_last_tecnet_loss', None) is not None:
-            aux += f', emb={policy._last_tecnet_loss:.4f}'
         print(f'Epoch {epoch}: avg_loss={avg_loss:.6f}, '
-              f'lr={lr_scheduler.get_last_lr()[0]:.2e}{aux}')
+              f'lr={lr_scheduler.get_last_lr()[0]:.2e}')
 
         # Evaluation
         if (evaluator is not None

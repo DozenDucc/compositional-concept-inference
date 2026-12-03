@@ -1,15 +1,10 @@
 import os
 import copy
-import numpy as np
 import torch
-import random
-from random import sample
 
-from .arrays import batch_to_device, to_np, to_device, to_torch
+from .arrays import batch_to_device, to_torch
 from .timer import Timer
-from diffuser.datasets import object_rearrangement
 from diffuser.utils.demo_sampling import DemoSetSampler
-from diffuser.utils.language import t5_embedding
 from diffuser.models.set_encoder import DemoSetEncoder
 
 
@@ -107,23 +102,17 @@ class Trainer(object):
             return
         self.ema.update_model_average(self.ema_model, self.model)
 
-    def train(self, n_train_steps, invert_model=False):
+    def train(self, n_train_steps):
         losses = []
         timer = Timer()
         for _ in range(n_train_steps):
             for _ in range(self.gradient_accumulate_every):
-                if not invert_model:
-                    batch = next(self.dataloader)
-                    batch = batch_to_device(batch, device=self.device)
-                    loss, infos = self.model.loss(*batch)
-                else:
-                    loss, infos = self.invert_model()
+                batch = next(self.dataloader)
+                batch = batch_to_device(batch, device=self.device)
+                loss, infos = self.model.loss(*batch)
                 loss = loss / self.gradient_accumulate_every
                 losses.append(round(loss.item(), 4))
-                if not invert_model:
-                    loss.backward()
-                else:
-                    loss.backward(retain_graph=True)
+                loss.backward()
             self.optimizer.step()
             self.optimizer.zero_grad()
             if self.predictor_optimizer is not None:
@@ -131,7 +120,7 @@ class Trainer(object):
                 if self._predictor_step % self.predictor_update_every == 0:
                     self.predictor_optimizer.step()
                     self.predictor_optimizer.zero_grad()
-            if self.step % self.update_ema_every == 0 and not invert_model:
+            if self.step % self.update_ema_every == 0:
                 self.step_ema()
             if self.step % self.save_freq == 0:
                 label = self.step // self.label_freq * self.label_freq
@@ -139,10 +128,10 @@ class Trainer(object):
             if self.step % self.log_freq == 0:
                 infos_str = ' | '.join([f'{key}: {val:8.4f}' for key, val in infos.items()])
                 print(f'{self.step}: {loss:8.4f} | {infos_str} | t: {timer():8.4f}', flush=True)
-            if self.step == 0 and self.sample_freq and not invert_model and not getattr(self.model, 'use_encoder_cond', False):
+            if self.step == 0 and self.sample_freq and not getattr(self.model, 'use_encoder_cond', False):
                 self.render_reference(self.n_reference)
             allow_encoder_samples = getattr(self, 'allow_encoder_samples', False)
-            if self.sample_freq and self.step % self.sample_freq == 0 and not invert_model and (allow_encoder_samples or not getattr(self.model, 'use_encoder_cond', False)):
+            if self.sample_freq and self.step % self.sample_freq == 0 and (allow_encoder_samples or not getattr(self.model, 'use_encoder_cond', False)):
                 self.render_samples()
             self.step += 1
         return losses
@@ -172,13 +161,6 @@ class Trainer(object):
         self.step = data['step']
         self.model.load_state_dict(data['model'])
         self.ema_model.load_state_dict(data['ema'])
-
-
-    def invert_model(self,):
-        '''
-            concept inference
-        '''
-        pass
 
 
     def render_reference(self, batch_size=10):
@@ -238,47 +220,6 @@ class TrainerObjectRearrangement(Trainer):
             n_reference=n_reference,
             bucket=bucket,
         )
-
-    def invert_model(self, invert_model=True):
-        batch_idx = random.randint(0,int(self.dataset.observations.shape[0])-1)
-        x, cond, dummy_cond = to_device(self.dataset.observations[batch_idx].reshape(1,-1), self.device), \
-                                self.dataset.conditions, \
-                                to_device(self.dataset.dummy_cond, self.device)
-        loss, infos = self.model.loss(x, cond, dummy_cond, invert_model=invert_model)
-        return loss, infos
-
-    def render_reference(self, batch_size=10):
-        dataloader_tmp = cycle(torch.utils.data.DataLoader(
-            self.dataset, batch_size=batch_size, num_workers=0, shuffle=True, pin_memory=True
-        ))
-        batch = dataloader_tmp.__next__()
-        dataloader_tmp.close()
-        trajectories = to_np(batch.trajectories)
-        conditions = [object_rearrangement.get_task(cond) for cond in to_np(batch.conditions)]
-        normed_observations = trajectories
-        observations = self.dataset.unnormalize(normed_observations)
-        savepath = os.path.join(self.logdir, f'_sample-reference.png')
-        self.renderer.composite(savepath, observations, conditions)
-
-    def render_samples(self, batch_size=2, n_samples=8):
-        for i in range(batch_size):
-            batch = self.dataloader_vis.__next__()
-            shapes = [0,1,2]
-            shapes_text = ['circle', 'triangle', 'square']
-            cond_shapes = sample(shapes, 2)
-            relations = ['right of', 'above']
-            cond_relation = sample(relations, 1)[0]
-            conditions_text = [shapes_text[cond_shapes[0]] + ' ' + cond_relation + ' ' + shapes_text[cond_shapes[1]]]
-            conditions = t5_embedding(conditions_text[0]).to(self.device)
-            dummy_cond = to_device(batch.dummy_cond, self.device)
-            conditions = conditions.repeat(n_samples,1)
-            dummy_cond = dummy_cond.repeat(n_samples,1)
-            samples = self.ema_model(conditions, dummy_cond)
-            trajectories = to_np(samples.trajectories)
-            normed_observations = trajectories
-            observations = self.dataset.unnormalize(normed_observations)
-            savepath = os.path.join(self.logdir, f'sample-{self.step}-{i}.png')
-            self.renderer.composite(savepath, observations, np.array(conditions_text).repeat(n_samples).reshape(n_samples,-1))
 
 
 

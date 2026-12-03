@@ -15,9 +15,6 @@ logbase = 'logs'
 
 base = {
     'diffusion': {
-        ## model
-        'model': 'models.MLPnet',
-        'diffusion': 'models.GaussianDiffusion',
         'horizon': 1,
         'n_diffusion_steps': 100,
         'action_weight': 10,
@@ -97,47 +94,4 @@ base = {
         'seed': None,
     },
 
-    'plan': {
-        'policy': 'sampling.GuidedPolicy',
-        'max_episode_length': 1000,
-        'batch_size': 64,
-        'device': 'cuda',
-        'seed': None,
-
-        ## sample_kwargs
-        'n_guide_steps': 2,
-        'scale': 0.1,
-        't_stopgrad': 2,
-        'scale_grad_by_std': True,
-
-        ## serialization
-        'loadbase': None,
-        'logbase': logbase,
-        'prefix': 'plans/',
-        'exp_name': watch(args_to_watch),
-        'vis_freq': 100,
-        'max_render': 8,
-
-        ## diffusion model
-        'horizon': 1,
-        'n_diffusion_steps': 100,
-        'learning_rate': 2e-4,
-
-        ## loading
-        ## run directory under logs/<dataset>/; set with --diffusion_loadpath
-        'diffusion_loadpath': 'f:diffusion/defaults_H{horizon}_T{n_diffusion_steps}/YYYYMMDD-HHMMSS',
-        'diffusion_epoch': 'latest',
-
-        'verbose': True,
-        'suffix': '0',
-
-        'n_concepts': None,
-        'dataset_name': None,
-        'compose_dataset': None,
-        'learn_weights': True,
-        'condition_guidance_w': 1.,
-        'dataset': 'object_rearrangement',
-        'n_epochs': 5,
-        'n_steps_per_epoch': 10000,
-    },
 }
