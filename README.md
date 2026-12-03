@@ -62,10 +62,6 @@ Run the scripts from `libero/`, with `DATA` pointing at the dataset root and `OU
 
 Evaluation uses 20 rollouts per task and DDIM sampling with 10 steps.
 
-### Checkpoints
-
-Trained checkpoints will be released separately; this section will link to them.
-
 ## License
 
 This code is released under the MIT License (see `LICENSE`). Parts are adapted from other projects; see `THIRD_PARTY_NOTICES.md`.
